@@ -37,19 +37,18 @@ class Database(Cog):
         if message.author.bot and not user_is_irc_bot(message):
             return
 
-        user = get_database_user(message.author)
-        if not user:
-            user = User(user_uid=message.author.id, username=str(message.author))
-            db_session.add(user)
-        else:
-            user.last_seen = message.created_at
-        # Commit the session so the user is available now
         try:
+            user = get_database_user(message.author)
+            if not user:
+                user = User(user_uid=message.author.id, username=str(message.author))
+                db_session.add(user)
+            else:
+                user.last_seen = message.created_at
+            # Commit the session so the user is available now
             db_session.commit()
-        except (ScalarListException, SQLAlchemyError) as e:
+        except (ScalarListException, SQLAlchemyError):
             db_session.rollback()
-            logging.exception(e)
-            # Something very wrong, but not way to reliably recover so abort
+            logging.exception("Failed to update database user, retrying on next message")
             return
 
         # Only log messages that were in a public channel
@@ -64,9 +63,14 @@ class Database(Cog):
             ):
                 # process karma if apropriate
                 if search(r"\+\+|--|\+\-", message.content):
-                    reply = process_karma(
-                        message, message.id, db_session, CONFIG.KARMA_TIMEOUT
-                    )
+                    try:
+                        reply = process_karma(
+                            message, message.id, db_session, CONFIG.KARMA_TIMEOUT
+                        )
+                    except (ScalarListException, SQLAlchemyError):
+                        db_session.rollback()
+                        logging.exception("Failed to process message karma")
+                        return
                     if reply:
                         await message.channel.send(reply)
 

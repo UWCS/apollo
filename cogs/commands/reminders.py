@@ -9,11 +9,12 @@ from discord.ext.commands import Bot, Context
 from humanize import precisedelta
 from pytz import timezone
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import joinedload
 from sqlalchemy_utils import ScalarListException
 
 import utils.utils
 from config import CONFIG
-from models import db_session
+from models import SessionLocal, db_session
 from models.reminder import Reminder
 from utils import get_database_user, get_name_string, parse_time, user_is_irc_bot
 
@@ -26,38 +27,50 @@ SHORT_HELP_TEXT = """Add or remove reminders."""
 async def reminder_check(bot: Bot):
     await bot.wait_until_ready()
     while not bot.is_closed():
-        now = datetime.now()
+        try:
+            await deliver_due_reminders(bot)
+        except SQLAlchemyError:
+            logging.exception("Reminder db operation failed, retrying next poll")
+        await asyncio.sleep(CONFIG.REMINDER_SEARCH_INTERVAL)
+
+
+async def deliver_due_reminders(bot: Bot):
+    with SessionLocal() as session:
         reminders = (
-            db_session.query(Reminder)
-            .filter(Reminder.trigger_at <= now, Reminder.triggered == False)  # noqa 712
+            session.query(Reminder)
+            .options(joinedload(Reminder.user))
+            .filter(Reminder.trigger_at <= datetime.now(), Reminder.triggered.is_(False))
             .all()
         )
-        for r in reminders:
-            if r.irc_name:
-                display_name = r.irc_name
-            else:
-                author_uid = r.user.user_uid
-                display_name = f"<@{author_uid}>"
-            channel = bot.get_channel(r.playback_channel_id)
-            message = f"Reminding {display_name}: " + r.reminder_content
-            if not channel:
-                # logging.warning(f"No channel matches: {r}")
-                continue
-            try:
-                await channel.send(message)
-            except discord.DiscordException:
-                # logging.warning(f"No channel access: {r}")
-                pass
-            r.triggered = True
-        db_session.commit()
 
-        await asyncio.sleep(CONFIG.REMINDER_SEARCH_INTERVAL)
+    for r in reminders:
+        if r.irc_name:
+            display_name = r.irc_name
+        else:
+            display_name = f"<@{r.user.user_uid}>"
+        channel = bot.get_channel(r.playback_channel_id)
+        message = f"Reminding {display_name}: " + r.reminder_content
+        if not channel:
+            continue
+        try:
+            await channel.send(message)
+        except discord.DiscordException:
+            pass
+
+        # persist reminders independently
+        with SessionLocal.begin() as session:
+            reminder = session.get(Reminder, r.id)
+            if reminder is not None:
+                reminder.triggered = True
 
 
 class Reminders(commands.Cog):
     def __init__(self, bot: Bot):
         self.bot = bot
-        self.bot.loop.create_task(reminder_check(self.bot))
+        self._reminder_task = self.bot.loop.create_task(reminder_check(self.bot))
+
+    def cog_unload(self):
+        self._reminder_task.cancel()
 
     @commands.hybrid_group(help=LONG_HELP_TEXT, brief=SHORT_HELP_TEXT)
     async def reminder(self, ctx: Context):

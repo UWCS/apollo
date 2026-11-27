@@ -6,8 +6,10 @@ import discord
 from discord import Intents
 from discord.ext import commands
 from discord.ext.commands import Bot, Context, check, errors, when_mentioned_or
+from sqlalchemy.exc import SQLAlchemyError
 
 from config import CONFIG
+from models import db_session
 from utils.custom_help import SimplePrettyHelp
 from utils.utils import done_react, is_compsoc_exec_in_guild, wait_react
 
@@ -135,6 +137,10 @@ async def on_command_error(ctx: Context[Bot], error: Exception):
     elif isinstance(error, errors.MissingRequiredArgument):
         assert ctx.command
         message = f"Argument {str(error.param.name)} is missing\nUsage: `{ctx.prefix}{ctx.command.name} {ctx.command.signature}`"
+    elif isinstance(error, SQLAlchemyError):
+        db_session.rollback()
+        logging.error("Database operation failed", exc_info=error)
+        message = "Database operation failed. Please try again."
     elif isinstance(error, discord.Forbidden):
         message = f"Bot does not have permissions to do this. {str(error.text)}"
         reraise = error

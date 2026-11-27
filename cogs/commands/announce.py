@@ -8,11 +8,12 @@ from discord.ext import commands
 from discord.ext.commands import Bot, Context, MissingPermissions
 from humanize import precisedelta
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import joinedload
 from sqlalchemy_utils import ScalarListException
 
 import utils.utils
 from config import CONFIG
-from models import db_session
+from models import SessionLocal, db_session
 from models.announcement import Announcement
 from utils import (
     DateTimeConverter,
@@ -72,7 +73,10 @@ class ContentModal(ui.Modal, title="Announcement Content"):
 class Announcements(commands.Cog):
     def __init__(self, bot: Bot):
         self.bot = bot
-        self.bot.loop.create_task(announcement_check(self.bot))
+        self._announcement_task = self.bot.loop.create_task(announcement_check(self.bot))
+
+    def cog_unload(self):
+        self._announcement_task.cancel()
 
     @commands.hybrid_group()
     @commands.check(is_compsoc_exec_in_guild)
@@ -258,15 +262,30 @@ async def announcement_check(bot):
     await bot.wait_until_ready()
     while not bot.is_closed():
         # Find announcements that need posting
-        now = datetime.datetime.now()
+        try:
+            await deliver_due_announcements(bot)
+        except SQLAlchemyError:
+            logging.exception("Announcement db operation failed, retrying next poll")
+        await asyncio.sleep(CONFIG.ANNOUNCEMENT_SEARCH_INTERVAL)
+
+
+async def deliver_due_announcements(bot):
+    with SessionLocal() as session:
         announcements = (
-            db_session.query(Announcement)
-            .filter(Announcement.trigger_at <= now, Announcement.triggered.is_(False))
+            session.query(Announcement)
+            .options(joinedload(Announcement.user))
+            .filter(
+                Announcement.trigger_at <= datetime.datetime.now(),
+                Announcement.triggered.is_(False),
+            )
             .all()
         )
 
-        for a in announcements:
-            channel = bot.get_channel(a.playback_channel_id)
+    for a in announcements:
+        channel = bot.get_channel(a.playback_channel_id)
+        if channel is None:
+            continue
+        try:
             webhook = await get_webhook(channel)
 
             # Find author info
@@ -281,16 +300,18 @@ async def announcement_check(bot):
                 )
                 name, avatar = author.name, author.avatar.url
 
-            message = a.announcement_content
-            a.triggered = True
-            db_session.commit()
+            with SessionLocal.begin() as session:
+                announcement = session.get(Announcement, a.id)
+                if announcement is None or announcement.triggered:
+                    continue
+                announcement.triggered = True
 
             # Post message
             await generate_announcement(
-                channel, message, webhook, name, avatar, AllowedMentions.all()
+                channel, a.announcement_content, webhook, name, avatar, AllowedMentions.all()
             )
-
-        await asyncio.sleep(CONFIG.ANNOUNCEMENT_SEARCH_INTERVAL)
+        except discord.DiscordException:
+            logging.exception("Failed to deliver announcement %s", a.id)
 
 
 async def preview_edit_menu(

@@ -2,16 +2,24 @@ import logging
 from typing import Annotated
 
 from sqlalchemy import BigInteger, ForeignKey, MetaData, create_engine
-from sqlalchemy.orm import DeclarativeBase, MappedAsDataclass, Session, mapped_column
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    MappedAsDataclass,
+    mapped_column,
+    sessionmaker,
+)
 
 from config import CONFIG
 
-# this is bad, redo this
-engine = create_engine(CONFIG.DATABASE_CONNECTION)
+# check connection pool
+engine = create_engine(CONFIG.DATABASE_CONNECTION, pool_pre_ping=True)
 if CONFIG.SQL_LOGGING:
     logging.basicConfig()
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
-db_session = Session(bind=engine, future=True)
+SessionLocal = sessionmaker(bind=engine)
+
+# todo: move all cogs out from sharing a session. use local for future
+db_session = SessionLocal()
 
 # some useful re-usable column types
 # dataclass args (init, default) cannot be part of annotations and must be explicit
